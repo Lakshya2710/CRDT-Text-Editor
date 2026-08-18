@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Spring Boot CRDT Editor</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/sockjs-client/1.5.0/sockjs.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/stomp.js/2.3.3/stomp.min.js"></script>
+    <style>
+        body { font-family: sans-serif; margin: 40px; background: #f4f4f9; }
+        textarea { width: 100%; height: 300px; font-size: 16px; padding: 12px; box-sizing: border-box; }
+        #status { font-size: 13px; color: #666; margin-bottom: 8px; }
+    </style>
+</head>
+<body>
+<h2>Collaborative CRDT Editor</h2>
+<div id="status">connecting...</div>
+<textarea id="editor" placeholder="Start typing collaboratively..."></textarea>
+
+<script>
+/*
+ * Known limitations (deliberately not hardened further for this demo):
+ * - integrate() here mirrors the server's O(n)-per-op RGA algorithm exactly,
+ *   which is fine at demo scale but would need an indexed structure at
+ *   production document sizes.
+ * - Cursor preservation on remote ops is heuristic (shift by one position
+ *   per remote insert/delete relative to the local cursor); it is not a
+ *   full operational-transform-style cursor mapping, so multi-character
+ *   remote pastes arriving while the local user is mid-edit can leave the
+ *   cursor slightly off. A production editor would use a real rich-text
+ *   component (e.g. ProseMirror/CodeMirror) with proper position mapping
+ *   instead of driving a raw <textarea>.
+ */
+
+const clientId = 'client_' + Math.random().toString(36).substring(2, 7);
+const docId = new URLSearchParams(location.search).get('doc') || 'doc_123';
+let counter = 0;
+
+// Full ordered sequence, INCLUDING tombstones - mirrors RgaDocument.elements
+// on the server exactly, so both sides make identical integrate() decisions.
+let elements = [];
+let cursorPos = 0;
+
+const textarea = document.getElementById('editor');
+const statusEl = document.getElementById('status');
+
+function newId() {
+    counter += 1;
+    return counter + '@' + clientId;
+}
+
+// --- JS mirror of RgaDocument.compareIds() - MUST match the Java version exactly ---
+function parseId(raw) {
+    if (raw === null || raw === undefined) return { counter: -1, clientId: '' };
+    const at = raw.indexOf('@');
+    if (at < 0) return { counter: -1, clientId: raw };
+    return { counter: parseInt(raw.substring(0, at), 10), clientId: raw.substring(at + 1) };
+}
+function compareIds(idA, idB) {
+    const a = parseId(idA), b = parseId(idB);
+    if (a.counter !== b.counter) return b.counter - a.counter;
+    return a.clientId < b.clientId ? 1 : (a.clientId > b.clientId ? -1 : 0);
+}
+
+function indexOfId(id) {
+    if (id === null || id === undefined) return -1;
+    for (let i = 0; i < elements.length; i++) {
+        if (elements[i].id === id) return i;
+    }
+    return -1;
+}
+
+// --- JS mirror of RgaDocument.integrate() - MUST match the Java algorithm exactly ---
+function integrate(incoming) {
+    if (indexOfId(incoming.id) !== -1) return; // idempotent - already applied
+
+    const originIdx = indexOfId(incoming.originId);
+    let i = originIdx + 1;
+
+    while (i < elements.length) {
+        const o = elements[i];
+        const oOriginIdx = indexOfId(o.originId);
+
+        if (oOriginIdx < originIdx) {
+            break;
+        } else if (oOriginIdx === originIdx) {
+            if (compareIds(o.id, incoming.id) < 0) {
+                i++;
+            } else {
+                break;
+            }
+        } else {
+            i++;
+        }
+    }
+    elements.splice(i, 0, incoming);
+    return i;
+}
+
+function visibleIndexOfPosition(fullIndex) {
+    // count non-deleted elements strictly before fullIndex
+    let count = 0;
+    for (let i = 0; i < fullIndex; i++) {
+        if (!elements[i].deleted) count++;
+    }
+    return count;
+}
+
+function plainText() {
+    let s = '';
+    for (const e of elements) if (!e.deleted) s += e.value;
+    return s;
+}
+
+function idAtVisibleIndex(visIdx) {
+    // returns the id of the visible element currently at position visIdx-1
+    // (i.e. the element that should become the new origin for an insert at
+    // visible position visIdx), or null if visIdx === 0.
+    if (visIdx <= 0) return null;
+    let count = 0;
+    for (const e of elements) {
+        if (!e.deleted) {
+            count++;
+            if (count === visIdx) return e.id;
+        }
+    }
+    return null;
+}
+
+function fullIndexOfNthVisible(visIdx) {
+    // returns the full-array index of the visIdx-th visible element (0-based)
+    let count = -1;
+    for (let i = 0; i < elements.length; i++) {
+        if (!elements[i].deleted) {
+            count++;
+            if (count === visIdx) return i;
+        }
+    }
+    return -1;
+}
+
+function render(preserveCursor) {
+    const pos = preserveCursor !== undefined ? preserveCursor : cursorPos;
+    textarea.value = plainText();
+    textarea.setSelectionRange(pos, pos);
+    cursorPos = pos;
+}
+
+// ---------------- WebSocket setup ----------------
+
+const socket = new SockJS('/ws-editor');
+const stompClient = Stomp.over(socket);
+stompClient.debug = null;
+
+stompClient.connect({}, function () {
+    statusEl.textContent = 'connected as ' + clientId + ' (doc: ' + docId + ')';
+
+    // Sync current document state before subscribing to live updates.
+    fetch('/api/document/' + docId)
+        .then(r => r.json())
+        .then(snapshot => {
+            elements = snapshot;
+            render(plainText().length); // start cursor at end of existing text
+        })
+        .then(() => {
+            stompClient.subscribe('/topic/document/' + docId, function (message) {
+                const op = JSON.parse(message.body);
+                applyRemoteOperation(op);
+            });
+        });
+}, function (err) {
+    statusEl.textContent = 'disconnected: ' + err;
+});
+
+function applyRemoteOperation(op) {
+    if (op.type === 'INSERT') {
+        const el = op.element;
+        if (el.id.split('@')[1] === clientId) return; // our own op, already applied locally
+
+        const insertedAtFull = integrate(el);
+        if (insertedAtFull === undefined) { render(); return; }
+
+        const insertedVisibleIdx = visibleIndexOfPosition(insertedAtFull);
+        if (insertedVisibleIdx <= cursorPos) cursorPos += 1;
+        render();
+    } else if (op.type === 'DELETE') {
+        const targetId = op.targetId;
+        const idx = indexOfId(targetId);
+        if (idx === -1) return;
+        if (elements[idx].deleted) { render(); return; } // already applied
+
+        const removedVisibleIdx = visibleIndexOfPosition(idx);
+        elements[idx].deleted = true;
+        if (removedVisibleIdx < cursorPos) cursorPos -= 1;
+        render();
+    }
+}
+
+function sendOperation(op) {
+    op.docId = docId;
+    stompClient.send('/app/edit/' + docId, {}, JSON.stringify(op));
+}
+
+// ---------------- Local input handling ----------------
+// We take full manual control via beforeinput + preventDefault, rather than
+// diffing the textarea's value after the fact - diffing a plain <textarea>
+// against arbitrary browser edit behavior (IME composition, autocomplete,
+// undo) is fragile; owning the mutation ourselves is far more reliable for
+// a from-scratch CRDT demo.
+
+textarea.addEventListener('beforeinput', function (e) {
+    e.preventDefault();
+    const start = textarea.selectionStart;
+    const end = textarea.selectionEnd;
+
+    if (end > start) {
+        // a selection is being replaced/deleted - delete it first
+        deleteRange(start, end);
+    }
+
+    switch (e.inputType) {
+        case 'insertText':
+        case 'insertFromPaste':
+        case 'insertCompositionText':
+            if (e.data) insertText(start, e.data);
+            break;
+        case 'deleteContentBackward':
+            if (end === start && start > 0) deleteRange(start - 1, start);
+            break;
+        case 'deleteContentForward':
+            if (end === start && start < plainText().length) deleteRange(start, start + 1);
+            break;
+        case 'insertLineBreak':
+            insertText(start, '\n');
+            break;
+        default:
+            // Unhandled input type (e.g. some IME edge cases) - ignored
+            // rather than silently corrupting state.
+            break;
+    }
+});
+
+function insertText(atVisibleIndex, text) {
+    let origin = idAtVisibleIndex(atVisibleIndex);
+    for (const ch of text) {
+        const id = newId();
+        const el = { id, originId: origin, value: ch, deleted: false };
+        integrate(el);
+        sendOperation({ type: 'INSERT', element: el });
+        origin = id;
+    }
+    cursorPos = atVisibleIndex + text.length;
+    render();
+}
+
+function deleteRange(fromVisible, toVisible) {
+    // delete visible positions [fromVisible, toVisible), highest index first
+    // so earlier indices in the loop stay valid as tombstones are applied
+    for (let v = toVisible - 1; v >= fromVisible; v--) {
+        const fullIdx = fullIndexOfNthVisible(v);
+        if (fullIdx === -1) continue;
+        const id = elements[fullIdx].id;
+        elements[fullIdx].deleted = true;
+        sendOperation({ type: 'DELETE', targetId: id });
+    }
+    cursorPos = fromVisible;
+    render();
+}
+</script>
+</body>
+</html>
