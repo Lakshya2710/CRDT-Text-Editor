@@ -2,8 +2,6 @@
 
 A lightweight collaborative text editor backend and frontend built with Spring Boot (Java 17) and WebSockets, demonstrating a CRDT-based approach to real-time, concurrent text editing. Intended for developers and researchers who want a simple reference implementation of CRDT synchronization over WebSockets with a static HTML frontend.
 
-I inspected the project POM and source layout (Java 17, Spring Boot web + websocket dependencies, and a src tree containing CRDT, controller, config and model packages) to produce this README.
-
 ## Features
 - CRDT-based text synchronization logic implemented in Java (package: `com.example.crdt.crdt`)
 - WebSocket API for real-time collaboration (WebSocket configuration in `WebSocketConfig.java`)
